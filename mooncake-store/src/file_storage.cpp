@@ -1,6 +1,7 @@
 #include "file_storage.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "aligned_client_buffer.hpp"
+#include "log_summary.h"
 #include "storage_backend.h"
 #include "client_metric.h"
 #include "utils.h"
@@ -361,6 +363,10 @@ tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGet(
     const std::vector<std::string>& keys, const std::vector<int64_t>& sizes) {
     auto start_time = std::chrono::steady_clock::now();
     auto allocate_res = AllocateBatch(keys, sizes);
+    const int64_t alloc_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start_time)
+            .count();
     if (!allocate_res) {
         LOG(ERROR) << "Failed to allocate batch objects";
         return tl::make_unexpected(allocate_res.error());
@@ -393,8 +399,12 @@ tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGet(
     auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time)
                             .count();
-    VLOG(1) << "Time taken for FileStorage::BatchGet: " << elapsed_time
+    VLOG(3) << "Time taken for FileStorage::BatchGet: " << elapsed_time
             << "us, key size: " << keys.size() << ", batch_id: " << batch_id;
+    // Read-path phase summary (see [READ-SUM]): alloc vs whole request. The
+    // per-bucket IO and the metadata plan are recorded deeper (BatchLoad).
+    LogSummaryStats::Instance().RecordReadCall(
+        alloc_us, static_cast<int64_t>(elapsed_time));
     return batch_result;
 }
 
@@ -403,6 +413,22 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     if (offloading_objects.empty()) {
         return {};
     }
+    // ---- per-tick diagnostics -------------------------------------------------
+    // One line per offload tick instead of one line per bucket (the per-bucket
+    // logs used to be ~190k lines per 4min window on a single store-server and
+    // drowned the log collector). See docs/logging-optimization-for-ssd-offload.md.
+    const auto tick_start = std::chrono::steady_clock::now();
+    int64_t tick_bytes = 0;
+    {
+        int64_t total_bytes = 0;
+        for (const auto& task : offloading_objects) {
+            if (task.size > 0) total_bytes += task.size;
+        }
+        tick_bytes = total_bytes;
+    }
+    std::atomic<int64_t> query_us_sum{0};
+    std::atomic<int64_t> offload_us_sum{0};
+    // -------------------------------------------------------------------------
     std::unordered_map<std::string, int64_t> storage_object_sizes;
     std::unordered_map<std::string, OffloadTaskItem> task_by_storage_key;
     storage_object_sizes.reserve(offloading_objects.size());
@@ -432,6 +458,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         }
         buckets_keys.emplace_back(std::move(keys));
     }
+    const auto group_end = std::chrono::steady_clock::now();
 
     auto complete_handler =
         [this, &task_by_storage_key](
@@ -494,8 +521,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             std::unordered_map<std::string, std::vector<Slice>>
                 user_batch_object;
+            const auto query_begin = std::chrono::steady_clock::now();
             auto query_result = BatchQuerySegmentSlices(user_keys, tenant_id,
                                                         user_batch_object);
+            query_us_sum.fetch_add(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - query_begin)
+                    .count(),
+                std::memory_order_relaxed);
             // BatchQuerySegmentSlices is now best-effort: it always returns
             // OK. Keys present in user_batch_object go to batch_object; the
             // rest are reported as failed.
@@ -603,8 +636,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             return res;
         };
+        const auto offload_begin = std::chrono::steady_clock::now();
         auto offload_res = storage_backend_->BatchOffload(
             host_batch_object, bucket_complete_handler, eviction_handler);
+        offload_us_sum.fetch_add(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - offload_begin)
+                .count(),
+            std::memory_order_relaxed);
 
         // Release staging buffers back to pool.
         for (auto& buf : staging_bufs) {
@@ -683,6 +722,188 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         }
     }
 
+    // ---- [OFFLOAD-TICK] / [SSD-EVICT] --------------------------------------
+    // Emitted once per heartbeat-driven offload tick. This single pair of lines
+    // replaces what used to be several hundred per-bucket VLOG(1) lines and
+    // carries the numbers needed to reason about the DRAM->SSD pipeline:
+    //   keys/buckets/bytes : how much the master handed over this tick
+    //   group/query/write/notify_us : where the time went
+    //   period_ms/duty     : real drain cadence (write time / (write + sleep))
+    //   evicted_ssd/evict_us : SSD-side eviction forced by this tick
+    {
+        const auto write_end = std::chrono::steady_clock::now();
+        const int64_t group_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(group_end -
+                                                                  tick_start)
+                .count();
+        const int64_t write_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(write_end -
+                                                                  group_end)
+                .count();
+        const int64_t total_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(write_end -
+                                                                  tick_start)
+                .count();
+
+        // Timing semantics (round 2 got this wrong, keep it documented):
+        //   period_us : tick_start(n) - tick_start(n-1)  -> the real cadence of
+        //               offload-bearing ticks (NOT the heartbeat period: a
+        //               heartbeat that carried no offload work logs nothing)
+        //   idle_us   : tick_start(n) - write_end(n-1)   -> the gap between the
+        //               end of the previous write phase and this tick
+        //   duty      : busy_us / period_us  -> fraction of the cycle spent
+        //               grouping+querying+writing
+        //   para      : bucket_work_us / write_us -> effective write-thread
+        //               parallelism (≈ write_threads when the pool is saturated)
+        int64_t period_us = 0;
+        int64_t idle_us = 0;
+        double duty = 0.0;
+        if (has_last_offload_tick_) {
+            period_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            tick_start - last_offload_tick_start_)
+                            .count();
+            idle_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          tick_start - last_offload_tick_end_)
+                          .count();
+            if (period_us > 0) {
+                duty = static_cast<double>(total_us) /
+                       static_cast<double>(period_us);
+                if (duty > 1.0) duty = 1.0;
+            }
+        }
+        const int64_t bucket_work_us =
+            offload_us_sum.load(std::memory_order_relaxed);
+        // Read-and-reset the bucket-write phase window (fed by
+        // BucketStorageBackend::WriteBucket on the write worker threads).
+        // Taken here so the phases describe exactly the buckets of this tick.
+        const auto bucket_write =
+            LogSummaryStats::Instance().TakeBucketWriteWindow();
+        // Same for the non-IO phases of BatchOffload (build / meta / the two
+        // master RPCs / exclusive-lock commit). See RecordOffload* in
+        // log_summary.h. Together with bucket_write and ssd_evict (prepare +
+        // finalize) they partition bucket_work_us; the remainder is `other_us`.
+        const auto bo =
+            LogSummaryStats::Instance().TakeOffloadPhaseWindow();
+        const auto ssd_evict =
+            LogSummaryStats::Instance().TakeSsdEvictWindow();
+        last_offload_tick_start_ = tick_start;
+        last_offload_tick_end_ = write_end;
+        has_last_offload_tick_ = true;
+
+        LOG(INFO) << "[OFFLOAD-TICK] keys=" << task_by_storage_key.size()
+                  << " buckets=" << buckets_keys.size()
+                  << " bytes=" << byte_size_to_string(
+                                        static_cast<uint64_t>(tick_bytes))
+                  << " group_us=" << group_us
+                  << " query_us="
+                  << query_us_sum.load(std::memory_order_relaxed)
+                  << " write_us=" << write_us
+                  << " bucket_work_us=" << bucket_work_us
+                  << " para="
+                  << (write_us > 0
+                          ? static_cast<double>(bucket_work_us) /
+                                static_cast<double>(write_us)
+                          : 0.0)
+                  << " failed=" << failed_tasks.size()
+                  << " period_us=" << period_us << " idle_us=" << idle_us
+                  << " duty=" << duty
+                  // Write-path phase split of the buckets written in this tick
+                  // (see LogSummaryStats::RecordBucketWrite). Sums are over all
+                  // buckets and all write threads, so compare them with each
+                  // other, not with period_us:
+                  //   open_us  : O_CREAT|O_TRUNC (must free the old 400 MB
+                  //              file's extents -> filesystem cost)
+                  //   writev_us: buffered copy into the page cache (CPU cost)
+                  //   sync_us  : fdatasync, the only phase that waits for the
+                  //              device (device cost + writeback throttling)
+                  << " bw_buckets=" << bucket_write.buckets
+                  << " bw_bytes=" << byte_size_to_string(
+                                        static_cast<uint64_t>(
+                                            bucket_write.bytes))
+                  << " open_us=" << bucket_write.open_us
+                  << " writev_us=" << bucket_write.write_us
+                  << " sync_us=" << bucket_write.sync_us
+                  << " sync_pct="
+                  << (bucket_write.open_us + bucket_write.write_us +
+                                  bucket_write.sync_us >
+                              0
+                          ? 100.0 * static_cast<double>(bucket_write.sync_us) /
+                                static_cast<double>(
+                                    bucket_write.open_us +
+                                    bucket_write.write_us +
+                                    bucket_write.sync_us)
+                          : 0.0)
+                  << " bw_us_max=" << bucket_write.us_max
+                  << " mb_per_s="
+                  << (write_us > 0 && bucket_write.bytes > 0
+                          ? static_cast<double>(bucket_write.bytes) / 1e6 /
+                                (static_cast<double>(write_us) / 1e6)
+                          : 0.0)
+                  // ---- non-IO phases of one bucket (patch 0016) ----
+                  // All are summed over the tick's buckets, like bucket_work_us.
+                  //   build_us     BuildBucket (iovec + metadata assembly)
+                  //   meta_us      StoreBucketMetadata (.meta file write)
+                  //   evict_rpc_us BatchEvictDiskReplica master RPC per bucket
+                  //   notify_rpc_us NotifyOffloadSuccess master RPC per bucket
+                  //   commit_us    exclusive mutex_ commit (dup-check + 486
+                  //                map inserts + lru_index_)
+                  //   evict_us     PrepareEviction+FinalizeEviction, taken from
+                  //                the [SSD-EVICT] window (prepare + delete)
+                  //   other_us     bucket_work_us minus everything above
+                  << " build_us=" << bo.build_us
+                  << " meta_us=" << bo.meta_us
+                  << " evict_rpc_us=" << bo.evict_rpc_us
+                  << " notify_rpc_us=" << bo.notify_rpc_us
+                  << " commit_us=" << bo.commit_us
+                  << " evict_us=" << ssd_evict.evict_us
+                  << " other_us="
+                  << std::max<int64_t>(
+                         0, bucket_work_us -
+                                (bucket_write.open_us + bucket_write.write_us +
+                                 bucket_write.sync_us + bo.build_us +
+                                 bo.meta_us + bo.evict_rpc_us +
+                                 bo.notify_rpc_us + bo.commit_us +
+                                 ssd_evict.evict_us))
+                  << " hb_interval_s="
+                  << config_.heartbeat_interval_seconds;
+
+        // Instantaneous write rate of this tick and the FIFO horizon it implies
+        // for this pod's SSD quota (horizon_s = quota / write_rate). Together
+        // with the master's [CAP-SUM] W_dram_s this is the total residence
+        // window W_total = W_dram_s + horizon_s. Per-tick values are noisy
+        // (period_us varies with the eviction cadence), so aggregate over pods
+        // and ticks offline before reading anything into a single line.
+        const double write_mb_s =
+            period_us > 0
+                ? (static_cast<double>(tick_bytes) / 1e6) /
+                      (static_cast<double>(period_us) / 1e6)
+                : 0.0;
+        const double ssd_horizon_s =
+            write_mb_s > 0.0
+                ? static_cast<double>(ssd_evict.quota) / (write_mb_s * 1e6)
+                : 0.0;
+        LOG(INFO) << "[SSD-EVICT] evict_checks=" << ssd_evict.triggered
+                  << " prepared_buckets=" << ssd_evict.prepared_buckets
+                  << " prepared_keys=" << ssd_evict.prepared_keys
+                  << " deleted_buckets=" << ssd_evict.deleted_buckets
+                  << " evict_us=" << ssd_evict.evict_us
+                  << " ssd_used="
+                  << byte_size_to_string(
+                         static_cast<uint64_t>(ssd_evict.total_size))
+                  << " ssd_quota="
+                  << byte_size_to_string(
+                         static_cast<uint64_t>(ssd_evict.quota))
+                  << " ssd_free="
+                  << byte_size_to_string(
+                         static_cast<uint64_t>(
+                             ssd_evict.quota > ssd_evict.total_size
+                                 ? ssd_evict.quota - ssd_evict.total_size
+                                 : 0))
+                  << " write_mb_s=" << write_mb_s
+                  << " horizon_s=" << ssd_horizon_s;
+    }
+    // ------------------------------------------------------------------------
+
     // Keys skipped by GroupOffloadingKeysByBucket don't appear in any bucket,
     // so they never reach BatchOffload or complete_handler.
     for (const auto& [storage_key, task] : task_by_storage_key) {
@@ -751,6 +972,46 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     std::vector<OffloadTaskItem>
         offloading_objects;  // Objects selected for offloading
 
+    // [HB-SUM] phase timing. The heartbeat loop is: this function + a fixed
+    // sleep(heartbeat_interval_seconds). Measuring each phase here is the only
+    // way to tell "the loop is slow because of the RPC" apart from "because of
+    // the disk writes" apart from "because of the configured sleep".
+    const auto hb_cycle_start = std::chrono::steady_clock::now();
+    auto phase_mark = hb_cycle_start;
+    // The period running from the previous heartbeat's start to this one is now
+    // known, and hb_pending_ holds
+    // exactly the phases that ran inside it, so commit them together. See the
+    // hb_pending_ comment in file_storage.h.
+    if (has_last_hb_cycle_) {
+        const int64_t cycle_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                hb_cycle_start - last_hb_cycle_start_)
+                .count();
+        ++hb_window_.cycles;
+        hb_window_.cycle_us += cycle_us;
+        if (cycle_us > hb_window_.cycle_us_max) {
+            hb_window_.cycle_us_max = cycle_us;
+        }
+        hb_window_.empty_heartbeats += hb_pending_.empty_heartbeats;
+        hb_window_.hb_rpc_us += hb_pending_.hb_rpc_us;
+        if (hb_pending_.hb_rpc_us_max > hb_window_.hb_rpc_us_max) {
+            hb_window_.hb_rpc_us_max = hb_pending_.hb_rpc_us_max;
+        }
+        hb_window_.offload_us += hb_pending_.offload_us;
+        if (hb_pending_.offload_us_max > hb_window_.offload_us_max) {
+            hb_window_.offload_us_max = hb_pending_.offload_us_max;
+        }
+        hb_window_.promo_pull_us += hb_pending_.promo_pull_us;
+        if (hb_pending_.promo_pull_us_max > hb_window_.promo_pull_us_max) {
+            hb_window_.promo_pull_us_max = hb_pending_.promo_pull_us_max;
+        }
+        hb_window_.promo_pulled += hb_pending_.promo_pulled;
+        hb_window_.promo_rounds += hb_pending_.promo_rounds;
+        hb_pending_ = HeartbeatPhaseWindow{};
+    }
+    last_hb_cycle_start_ = hb_cycle_start;
+    has_last_hb_cycle_ = true;
+
     // === STEP 1: Send heartbeat and get offloading decisions ===
     {
         MutexLocker locker(&offloading_mutex_);
@@ -806,6 +1067,13 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         }
     }
 
+    const auto hb_rpc_end = std::chrono::steady_clock::now();
+    const int64_t hb_rpc_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(hb_rpc_end -
+                                                             phase_mark)
+            .count();
+    phase_mark = hb_rpc_end;
+
     if (!offloading_objects.empty()) {
         // === STEP 2: Persist offloaded objects (trigger actual data
         // migration) ===
@@ -818,6 +1086,24 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
 
         VLOG(1) << "Completed heartbeat with offloaded objects count: "
                 << offloading_objects.size();
+    } else {
+        ++hb_pending_.empty_heartbeats;
+    }
+    {
+        const auto offload_end = std::chrono::steady_clock::now();
+        const int64_t offload_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(offload_end -
+                                                                 phase_mark)
+                .count();
+        phase_mark = offload_end;
+        hb_pending_.hb_rpc_us += hb_rpc_us;
+        if (hb_rpc_us > hb_pending_.hb_rpc_us_max) {
+            hb_pending_.hb_rpc_us_max = hb_rpc_us;
+        }
+        hb_pending_.offload_us += offload_us;
+        if (offload_us > hb_pending_.offload_us_max) {
+            hb_pending_.offload_us_max = offload_us;
+        }
     }
 
     // Pull any pending L2->L1 promotion work for this client. Execution is
@@ -825,6 +1111,142 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Always called, even when offloading_objects is empty, so promotion
     // backlog can drain independently of the offload path.
     (void)ProcessPromotionTasks();
+    const auto promo_end = std::chrono::steady_clock::now();
+    {
+        const int64_t promo_pull_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(promo_end -
+                                                                 phase_mark)
+                .count();
+        hb_pending_.promo_pull_us += promo_pull_us;
+        if (promo_pull_us > hb_pending_.promo_pull_us_max) {
+            hb_pending_.promo_pull_us_max = promo_pull_us;
+        }
+        hb_pending_.promo_pulled += last_promo_pulled_;
+        hb_pending_.promo_rounds += last_promo_rounds_;
+        phase_mark = promo_end;
+    }
+
+    // [HB-SUM]: one line per ~5s describing the heartbeat loop itself, so the
+    // idle part of the cycle can be attributed. `cycle_us` is measured
+    // start-to-start across iterations, so it *includes* the fixed
+    // sleep(heartbeat_interval_seconds) that sits in the thread loop; and
+    // `other_us` is the part not covered by rpc/offload/promo, i.e. that sleep
+    // plus [READ-SUM] emission and any early-return path.
+    (void)phase_mark;
+    {
+        const auto hb_cycle_end = std::chrono::steady_clock::now();
+        // Note: the cycle length and this heartbeat's phases are committed at
+        // the *start* of the next heartbeat (see hb_pending_), because only then
+        // is the period they belong to known. Here we only decide whether to
+        // emit the accumulated window.
+        const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                hb_cycle_end.time_since_epoch())
+                .count();
+        int64_t last_ms = last_hb_summary_ms_.load(std::memory_order_relaxed);
+        if (now_ms - last_ms >= kHbSummaryIntervalMs &&
+            last_hb_summary_ms_.compare_exchange_strong(
+                last_ms, now_ms, std::memory_order_relaxed)) {
+            const auto& w = hb_window_;
+            const int64_t n = w.cycles > 0 ? w.cycles : 1;
+            LOG(INFO) << "[HB-SUM] n=" << w.cycles
+                      << " empty=" << w.empty_heartbeats
+                      << " cycle_us_avg=" << (w.cycle_us / n)
+                      << " cycle_us_max=" << w.cycle_us_max
+                      << " rpc_us_avg=" << (w.hb_rpc_us / n)
+                      << " rpc_us_max=" << w.hb_rpc_us_max
+                      << " offload_us_avg=" << (w.offload_us / n)
+                      << " offload_us_max=" << w.offload_us_max
+                      << " promo_us_avg=" << (w.promo_pull_us / n)
+                      << " promo_us_max=" << w.promo_pull_us_max
+                      << " promo_pulled=" << w.promo_pulled
+                      << " promo_rounds=" << w.promo_rounds
+                      << " other_us_avg="
+                      << (std::max<int64_t>(
+                              0, w.cycle_us - w.hb_rpc_us - w.offload_us -
+                                     w.promo_pull_us) /
+                          n)
+                      << " hb_interval_s="
+                      << config_.heartbeat_interval_seconds;
+            hb_window_ = HeartbeatPhaseWindow{};
+        }
+    }
+
+    // [READ-SUM]: windowed SSD read aggregate, emitted from this single thread so
+    // the line order is stable. Replaces the per-bucket read logs (which used to
+    // be ~190k lines per 4min window on this pod).
+    {
+        const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        int64_t last_ms =
+            last_read_summary_ms_.load(std::memory_order_relaxed);
+        if (now_ms - last_ms >= kReadSummaryIntervalMs &&
+            last_read_summary_ms_.compare_exchange_strong(
+                last_ms, now_ms, std::memory_order_relaxed)) {
+            const auto read_window =
+                LogSummaryStats::Instance().TakeReadWindow();
+            // Read-path phases: taken on every emission (cheap) so a window
+            // with phases but no bucket reads is not silently dropped.
+            const auto rp = LogSummaryStats::Instance().TakeReadPhaseWindow();
+            if (read_window.calls > 0) {
+                const double thr_mb_s =
+                    read_window.us_sum > 0
+                        ? (static_cast<double>(read_window.bytes) / 1024.0 /
+                           1024.0) /
+                              (static_cast<double>(read_window.us_sum) / 1e6)
+                        : 0.0;
+                const double single_key_ratio =
+                    read_window.buckets > 0
+                        ? static_cast<double>(read_window.single_key_buckets) /
+                              static_cast<double>(read_window.buckets)
+                        : 0.0;
+                LOG(INFO) << "[READ-SUM] window_ms=" << (now_ms - last_ms)
+                          << " calls=" << read_window.calls
+                          << " keys=" << read_window.keys
+                          << " buckets=" << read_window.buckets
+                          << " bytes="
+                          << byte_size_to_string(
+                                 static_cast<uint64_t>(read_window.bytes))
+                          << " single_key_bucket_ratio=" << single_key_ratio
+                          << " read_us_sum=" << read_window.us_sum
+                          << " read_us_max=" << read_window.us_max
+                          << " agg_thr_mb_s=" << thr_mb_s
+                          // ---- read-path phase breakdown (patch 0017) ----
+                          // One store-side Get call = queue (pool wait) +
+                          // alloc (dest slices) + lock (shared metadata lock
+                          // wait) + plan (metadata copy) + io (open+pread+
+                          // merge, the part in read_us_sum). total is the whole
+                          // FileStorage::BatchGet. Averages are per call
+                          // (rp.calls) for call-level fields and per bucket
+                          // (rp.buckets) for bucket-level fields.
+                          << " rp_calls=" << rp.calls
+                          << " rp_queue_us_avg="
+                          << (rp.calls > 0 ? rp.queue_us / rp.calls : 0)
+                          << " rp_queue_us_max=" << rp.queue_us_max
+                          << " rp_alloc_us_avg="
+                          << (rp.calls > 0 ? rp.alloc_us / rp.calls : 0)
+                          << " rp_alloc_us_max=" << rp.alloc_us_max
+                          << " rp_lock_us_avg="
+                          << (rp.calls > 0 ? rp.lock_us / rp.calls : 0)
+                          << " rp_lock_us_max=" << rp.lock_us_max
+                          << " rp_plan_us_avg="
+                          << (rp.calls > 0 ? rp.plan_us / rp.calls : 0)
+                          << " rp_plan_us_max=" << rp.plan_us_max
+                          << " rp_total_us_avg="
+                          << (rp.calls > 0 ? rp.total_us / rp.calls : 0)
+                          << " rp_total_us_max=" << rp.total_us_max
+                          << " rp_buckets=" << rp.buckets
+                          << " rp_open_us_avg="
+                          << (rp.buckets > 0 ? rp.open_us / rp.buckets : 0)
+                          << " rp_pread_us_avg="
+                          << (rp.buckets > 0 ? rp.pread_us / rp.buckets : 0)
+                          << " rp_merge_us_avg="
+                          << (rp.buckets > 0 ? rp.merge_us / rp.buckets : 0);
+            }
+        }
+    }
 
     // TODO(eviction): Implement an LRU eviction mechanism to manage local
     // storage capacity.
@@ -836,6 +1258,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    last_promo_pulled_ = 0;
+    last_promo_rounds_ = 0;
     std::vector<PromotionTaskItem> promotion_objects;
     auto heartbeat_result =
         client_->PromotionObjectHeartbeat(promotion_objects);
@@ -853,6 +1277,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
     if (promotion_objects.empty()) {
         return {};
     }
+    last_promo_pulled_ = static_cast<int64_t>(promotion_objects.size());
+    last_promo_rounds_ = 1;
 
     VLOG(1) << "ProcessPromotionTasks pulled " << promotion_objects.size()
             << " promotion candidate(s) from master";
@@ -868,6 +1294,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
         for (const auto& task : promotion_objects) {
             (void)ProcessPromotionTask(task, sync_preferred_segments);
         }
+        last_promo_pulled_ = static_cast<int64_t>(promotion_objects.size());
+        last_promo_rounds_ = 1;
         return {};
     }
 
@@ -943,6 +1371,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
         }
     }
 
+    last_promo_pulled_ = static_cast<int64_t>(pulled_tasks);
+    last_promo_rounds_ = static_cast<int64_t>(heartbeat_rounds);
     VLOG(1) << "ProcessPromotionTasks pulled " << pulled_tasks
             << " promotion candidate(s) from master in " << heartbeat_rounds
             << " heartbeat round(s), enqueued " << enqueued_tasks
@@ -1060,7 +1490,7 @@ FileStorage::PromotionExecutionResult FileStorage::ProcessPromotionTask(
     }
 
     result.completed = true;
-    VLOG(1) << "Promotion completed for key=" << key << ", size=" << size;
+    VLOG(2) << "Promotion completed for key=" << key << ", size=" << size;
     return result;
 }
 
@@ -1137,7 +1567,7 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
     auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time)
                             .count();
-    VLOG(1) << "Time taken for BatchStore: " << elapsed_time
+    VLOG(2) << "Time taken for BatchStore: " << elapsed_time
             << "us,with keys count: " << batch_object.size();
     if (!result) {
         LOG(ERROR) << "Batch load object failed,err_code = " << result.error();
@@ -1303,7 +1733,7 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
     MutexLocker locker(&client_buffer_mutex_);
     auto it = client_buffer_allocated_batches_.find(batch_id);
     if (it != client_buffer_allocated_batches_.end()) {
-        VLOG(1) << "Releasing buffer for batch_id: " << batch_id
+        VLOG(3) << "Releasing buffer for batch_id: " << batch_id
                 << " (transfer completed)";
         client_buffer_allocated_batches_.erase(it);
         return true;

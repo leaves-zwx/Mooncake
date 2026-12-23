@@ -23,6 +23,7 @@
 
 #include "http_metadata_server.h"
 #include "master_metric_manager.h"
+#include "log_summary.h"
 #include "common.h"
 #include "segment.h"
 #ifdef USE_HTTP
@@ -2136,7 +2137,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKey(
             const auto& key = keys[i];
             auto it = tenant_state.metadata.find(key);
             if (it == tenant_state.metadata.end() || !it->second.IsValid()) {
-                VLOG(1) << "key=" << key << ", tenant_id=" << normalized_tenant
+                VLOG(2) << "key=" << key << ", tenant_id=" << normalized_tenant
                         << ", info=object_not_found";
                 results[i] = false;
                 continue;
@@ -2786,7 +2787,7 @@ auto MasterService::AllocateAndInsertMetadata(
             ssd_provider);
 
         if (!allocation_result.has_value()) {
-            VLOG(1) << "Failed to allocate replicas for key=" << key
+            VLOG(2) << "Failed to allocate replicas for key=" << key
                     << ", error: " << allocation_result.error();
             if (allocation_result.error() == ErrorCode::INVALID_PARAMS) {
                 abort_reserved_quota();
@@ -2875,7 +2876,7 @@ auto MasterService::AllocateAndInsertMetadata(
     std::vector<Replica::Descriptor> replica_list;
     replica_list.reserve(replicas.size());
     int i = 0;
-    VLOG(1) << "PutStart, create replicas: client_id=" << client_id
+    VLOG(2) << "PutStart, create replicas: client_id=" << client_id
             << ", key=" << key << ", value_length=" << value_length;
     for (const auto& replica : replicas) {
         const auto desc = replica.get_descriptor();
@@ -2883,13 +2884,13 @@ auto MasterService::AllocateAndInsertMetadata(
 
         if (replica.is_memory_replica()) {
             const auto& mem_desc = desc.get_memory_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": buffer_address="
+            VLOG(3) << "Replica #" << ++i << ": buffer_address="
                     << mem_desc.buffer_descriptor.buffer_address_
                     << ", transport_endpoint="
                     << mem_desc.buffer_descriptor.transport_endpoint_;
         } else if (replica.is_nof_replica()) {
             const auto& nof_desc = desc.get_nof_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": buffer_address="
+            VLOG(3) << "Replica #" << ++i << ": buffer_address="
                     << nof_desc.buffer_descriptor.buffer_address_
                     << ", transport_endpoint="
                     << nof_desc.buffer_descriptor.transport_endpoint_;
@@ -2911,6 +2912,11 @@ auto MasterService::AllocateAndInsertMetadata(
     RegisterGroupMember(tenant_state, tenant_id, key, group_id);
     tenant_state.processing_keys.insert(key);
 
+    // [PUT-SUM] input: one item accepted, and how many MEMORY replicas it
+    // really got. put_replicas / put_items is the effective replica_num, which
+    // is what makes the DRAM turnover (bytes/s) 2~3x the injected data rate.
+    LogSummaryStats::Instance().RecordPutStart(
+        1, static_cast<int64_t>(allocated_memory_replicas));
     return replica_list;
 }
 
@@ -2959,7 +2965,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    VLOG(1) << "key=" << key << ", value_length=" << slice_length
+    VLOG(3) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=put_start_begin";
 
     auto group_id_result = GetGroupIdForKey(config, 1, 0);
@@ -5199,6 +5205,7 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     const uint8_t freq = promotion_sketch_->increment(admission_key);
     if (freq < promotion_admission_threshold_) {
         MasterMetricManager::instance().inc_promotion_rejected_frequency();
+        LogSummaryStats::Instance().RecordPromotionRejected(0);
         return;
     }
 
@@ -5209,6 +5216,7 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
         MasterMetricManager::instance().get_global_mem_used_ratio();
     if (used_ratio >= eviction_high_watermark_ratio_) {
         MasterMetricManager::instance().inc_promotion_rejected_watermark();
+        LogSummaryStats::Instance().RecordPromotionRejected(1);
         return;
     }
 
@@ -5241,6 +5249,7 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     if (promotion_in_flight_.load(std::memory_order_relaxed) >=
         promotion_queue_limit_) {
         MasterMetricManager::instance().inc_promotion_rejected_cap();
+        LogSummaryStats::Instance().RecordPromotionRejected(2);
         return;
     }
 
@@ -5284,6 +5293,7 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_admitted();
+    LogSummaryStats::Instance().RecordPromotionAdmitted();
     VLOG(1) << "promotion_queued key=" << key << " size=" << object_size;
 }
 
@@ -5398,6 +5408,10 @@ auto MasterService::PromotionAllocStart(
             return tl::make_unexpected(allocation_result.error());
         }
         staged_replicas = std::move(allocation_result.value());
+        // [PUT-SUM] promo_alloc: one MEMORY replica allocated by the promotion
+        // path. Kept next to the put counters so the allocator's total input
+        // (put_replicas + promo_alloc) can be reconciled with [ALLOC-SUM] ok=.
+        LogSummaryStats::Instance().RecordPromotionAllocAttempt();
     }
     if (staged_replicas.empty()) {
         abort_reserved_quota();
@@ -5503,8 +5517,11 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         MasterMetricManager::instance().inc_promotion_completed();
         MasterMetricManager::instance().inc_promotion_completed_bytes(
             static_cast<int64_t>(completed_bytes));
+        LogSummaryStats::Instance().RecordPromotionCompleted(
+            static_cast<int64_t>(completed_bytes));
     } else {
         MasterMetricManager::instance().inc_promotion_cancelled();
+        LogSummaryStats::Instance().RecordPromotionFailed();
     }
 
     // Erase the per-client promotion_objects entry (best-effort; the
@@ -5575,6 +5592,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
     MasterMetricManager::instance().dec_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_failed();
+    LogSummaryStats::Instance().RecordPromotionFailed();
 
     // Clear the holder's per-client promotion_objects entry. Same
     // best-effort cleanup pattern as NotifyPromotionSuccess — the
@@ -5595,11 +5613,399 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     return {};
 }
 
+// ---------------------------------------------------------------------------
+// Periodic INFO summaries.
+//
+// These lines exist so a whole incident window can be reconstructed from a
+// single log file: the gate *inputs* ([EVICT-GATE]) are printed whether or not
+// eviction fires, the allocator extremes ([ALLOC-SUM]) are windowed instead of
+// one line per failure, and the offload backlog ([OFFLOAD-Q]) is the size of the
+// memory that is pinned for offload and therefore not evictable.
+// ---------------------------------------------------------------------------
+void MasterService::MaybeEmitPeriodicLogSummaries() {
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    int64_t last_ms = last_log_summary_ms_.load(std::memory_order_relaxed);
+    if (now_ms - last_ms < kLogSummaryIntervalMs) {
+        return;
+    }
+    if (!last_log_summary_ms_.compare_exchange_strong(
+            last_ms, now_ms, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const double used_ratio =
+        MasterMetricManager::instance().get_global_mem_used_ratio();
+
+    // Per-segment occupancy extremes: a segment that is individually full will
+    // fail allocations even when the cluster-wide ratio still looks healthy.
+    double seg_min = 1.0;
+    double seg_max = 0.0;
+    int64_t seg_cnt = 0;
+    {
+        ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+        std::vector<std::string> segment_names;
+        if (segment_access.GetAllSegments(segment_names) == ErrorCode::OK) {
+            for (const auto& name : segment_names) {
+                const int64_t capacity = MasterMetricManager::instance()
+                                             .get_segment_total_mem_capacity(name);
+                if (capacity <= 0) {
+                    continue;
+                }
+                const int64_t allocated = MasterMetricManager::instance()
+                                              .get_segment_allocated_mem_size(name);
+                const double ratio = static_cast<double>(allocated) /
+                                     static_cast<double>(capacity);
+                if (seg_cnt == 0 || ratio < seg_min) {
+                    seg_min = ratio;
+                }
+                if (ratio > seg_max) {
+                    seg_max = ratio;
+                }
+                ++seg_cnt;
+            }
+        }
+    }
+
+    // [EVICT-GATE] is emitted every 3rd tick: its inputs only move when the
+    // workload or the watermark changes, and it was the single noisiest line
+    // (one per 5 s even when completely idle). The other summaries below keep
+    // the full cadence.
+    static int64_t gate_tick = 0;
+    if (gate_tick++ % 3 == 0) {
+        LOG(INFO) << "[EVICT-GATE] used=" << used_ratio
+                  << " alloc=" << MasterMetricManager::instance().get_allocated_mem_size()
+                  << " cap=" << MasterMetricManager::instance().get_total_mem_capacity()
+                  << " seg_cnt=" << seg_cnt << " seg_used_min=" << seg_min
+                  << " seg_used_max=" << seg_max
+                  << " watermark=" << eviction_high_watermark_ratio_
+                  << " evict_ratio=" << eviction_ratio_
+                  << " need_evict=" << need_mem_eviction_.load()
+                  << " force_evict=" << offload_force_evict_
+                  << " offload_on_evict=" << offload_on_evict_
+                  << " q_limit=" << offloading_queue_limit_;
+    }
+
+    // Allocation window. Skipped when idle so a quiet master stays quiet; the
+    // gate line above still ticks, so a gap in this line means "no allocation".
+    const auto alloc_window = LogSummaryStats::Instance().TakeAllocWindow();
+    if (alloc_window.ok > 0 || alloc_window.fail > 0) {
+        // Why allocation failed, so [ALLOC-SUM] answers the question without a
+        // second query: an empty pool (free_min ~ 0) is a capacity problem,
+        // while "there is room but not one contiguous run big enough" is a
+        // fragmentation problem with a completely different fix.
+        const char* alloc_fail_class = "none";
+        if (alloc_window.fail > 0) {
+            if (alloc_window.has_free_sample &&
+                alloc_window.free_min < (1 << 20)) {
+                alloc_fail_class = "pool_full";
+            } else if (alloc_window.has_free_sample &&
+                       alloc_window.largest_max < alloc_window.fail_req_max) {
+                alloc_fail_class = "fragmented";
+            } else {
+                alloc_fail_class = "quota_or_burst";
+            }
+        }
+        LOG(INFO) << "[ALLOC-SUM] ok=" << alloc_window.ok
+                  << " fail=" << alloc_window.fail
+                  << " ok_bytes=" << byte_size_to_string(alloc_window.ok_bytes)
+                  << " fail_bytes="
+                  << byte_size_to_string(alloc_window.fail_bytes)
+                  << " fail_req_max="
+                  << byte_size_to_string(alloc_window.fail_req_max)
+                  << " fail_class=" << alloc_fail_class
+                  << " free_min="
+                  << (alloc_window.has_free_sample
+                          ? byte_size_to_string(alloc_window.free_min)
+                          : std::string("n/a"))
+                  << " largest_min="
+                  << (alloc_window.has_free_sample
+                          ? byte_size_to_string(alloc_window.largest_min)
+                          : std::string("n/a"))
+                  << " largest_max="
+                  << byte_size_to_string(alloc_window.largest_max)
+                  << " bytes_avg="
+                  << (alloc_window.ok > 0
+                          ? alloc_window.ok_bytes / alloc_window.ok
+                          : 0);
+    }
+
+    const auto evict_window = LogSummaryStats::Instance().TakeEvictWindow();
+    if (evict_window.cycles > 0) {
+        LOG(INFO) << "[EVICT-SUM] cycles=" << evict_window.cycles
+                  << " evicted=" << evict_window.evicted
+                  << " freed=" << byte_size_to_string(evict_window.freed_bytes)
+                  << " offload_queued=" << evict_window.queued
+                  << " push_skip=" << evict_window.push_skip
+                  << " force_drop=" << evict_window.force_drop
+                  << " offload_expired=" << evict_window.offload_expired
+                  << " released_discarded="
+                  << evict_window.released_discarded;
+        // A task that expired while it was queued means the key never got its
+        // disk copy: it stays in DRAM until it is evicted, and then it is gone.
+        // Silent (no per-key log) so it has to be surfaced here.
+        if (evict_window.offload_expired > 0) {
+            LOG(WARNING)
+                << "[OFFLOAD-EXPIRED] n=" << evict_window.offload_expired
+                << " offload task(s) expired in this window; the write path is "
+                   "behind and those keys have no disk copy";
+        }
+    }
+
+    // Get outcome breakdown: the line that separates the three cases a dropped
+    // hit rate can mean -- served from DRAM (RDMA, microseconds), served from
+    // SSD (a *slow* hit: one disk read, milliseconds to seconds), or not found
+    // at all (the client has to recompute). MasterMetricManager keeps lifetime
+    // counters, so they are differenced per window here.
+    {
+        static int64_t last_mem_hit = 0;
+        static int64_t last_file_hit = 0;
+        static int64_t last_valid = 0;
+        static int64_t last_total = 0;
+        static int64_t last_mem_hit_bytes = 0;
+        static int64_t last_file_hit_bytes = 0;
+        auto& metrics = MasterMetricManager::instance();
+        const int64_t mem_hit = metrics.get_mem_cache_hit_nums();
+        const int64_t file_hit = metrics.get_file_cache_hit_nums();
+        const int64_t valid = metrics.get_valid_get_nums();
+        const int64_t total = metrics.get_total_get_nums();
+        const int64_t mem_hit_bytes = metrics.get_mem_cache_hit_bytes();
+        const int64_t file_hit_bytes = metrics.get_file_cache_hit_bytes();
+        const int64_t d_mem = mem_hit - last_mem_hit;
+        const int64_t d_file = file_hit - last_file_hit;
+        const int64_t d_valid = valid - last_valid;
+        const int64_t d_total = total - last_total;
+        const int64_t d_mem_bytes = mem_hit_bytes - last_mem_hit_bytes;
+        const int64_t d_file_bytes = file_hit_bytes - last_file_hit_bytes;
+        last_mem_hit = mem_hit;
+        last_file_hit = file_hit;
+        last_valid = valid;
+        last_total = total;
+        last_mem_hit_bytes = mem_hit_bytes;
+        last_file_hit_bytes = file_hit_bytes;
+        // A Get can also be satisfied by a non-local replica (NoF, remote
+        // disk); those bump neither mem_hit nor file_hit, so keep the remainder
+        // as its own field instead of folding it into "miss".
+        const int64_t other_hit = d_valid - d_mem - d_file;
+        const int64_t not_found = d_total - d_valid;
+        const auto rate = [](int64_t part, int64_t whole) {
+            return whole > 0 ? static_cast<double>(part) /
+                                   static_cast<double>(whole)
+                             : 0.0;
+        };
+        // Skipped while idle, like [ALLOC-SUM]: the counters are cumulative, so
+        // a skipped window simply widens the next one instead of losing data.
+        // (No early return here: the remaining summaries still have to run.)
+        if (d_total > 0 || d_valid > 0 || d_mem > 0 || d_file > 0) {
+            LOG(INFO) << "[GET-SUM] reqs=" << d_total << " valid=" << d_valid
+                      << " mem_hit=" << d_mem << " file_hit=" << d_file
+                      << " other_hit=" << other_hit
+                      << " not_found=" << not_found << " mem_hit_bytes="
+                      << byte_size_to_string(d_mem_bytes > 0
+                                                 ? static_cast<uint64_t>(
+                                                       d_mem_bytes)
+                                                 : 0)
+                      << " file_hit_bytes="
+                      << byte_size_to_string(d_file_bytes > 0
+                                                 ? static_cast<uint64_t>(
+                                                       d_file_bytes)
+                                                 : 0)
+                      << " mem_rate=" << rate(d_mem, d_total)
+                      << " file_rate=" << rate(d_file, d_total)
+                      << " hit_rate=" << rate(d_valid, d_total);
+        }
+    }
+
+    // Capacity / residence-time snapshot. W_dram is how long a key allocated
+    // right now can expect to stay in DRAM at the current allocation rate, i.e.
+    // the boundary between a fast (DRAM) hit and a slow (SSD) hit. The matching
+    // SSD side is [SSD-EVICT] horizon_s on the store, so
+    // W_total = W_dram_s + horizon_s. Snapshot, not a window: one line a minute
+    // is enough for a quantity that moves on the scale of the eviction cycle.
+    static int64_t cap_tick = 0;
+    if (++cap_tick % 12 == 0) {
+        const int64_t dram_cap =
+            MasterMetricManager::instance().get_total_mem_capacity();
+        const int64_t dram_used =
+            MasterMetricManager::instance().get_allocated_mem_size();
+        const int64_t ssd_used =
+            MasterMetricManager::instance().get_allocated_file_size();
+        const int64_t ssd_quota =
+            MasterMetricManager::instance().get_total_file_capacity();
+        const int64_t elapsed_ms = now_ms - last_ms;
+        const double window_s =
+            elapsed_ms > 0 ? static_cast<double>(elapsed_ms) / 1000.0 : 0.0;
+        const double alloc_bps =
+            window_s > 0.0
+                ? static_cast<double>(alloc_window.ok_bytes) / window_s
+                : 0.0;
+        const bool ssd_quota_known =
+            ssd_quota > 0 && ssd_quota < (int64_t{1} << 60);
+        LOG(INFO) << "[CAP-SUM] window_ms=" << elapsed_ms
+                  << " dram_cap=" << byte_size_to_string(dram_cap)
+                  << " dram_used=" << byte_size_to_string(dram_used)
+                  << " dram_used_ratio="
+                  << (dram_cap > 0
+                          ? static_cast<double>(dram_used) /
+                                static_cast<double>(dram_cap)
+                          : 0.0)
+                  << " ssd_used=" << byte_size_to_string(ssd_used)
+                  << " ssd_quota="
+                  << (ssd_quota_known
+                          ? byte_size_to_string(ssd_quota)
+                          : std::string("n/a"))
+                  << " alloc_bps=" << static_cast<int64_t>(alloc_bps)
+                  << " W_dram_s="
+                  << (alloc_bps > 0.0
+                          ? static_cast<double>(dram_used) / alloc_bps
+                          : 0.0);
+    }
+
+    // Offload backlog: keys already queued for offload (hence pinned, hence not
+    // evictable) but not yet delivered to the client. `pinned` is the DRAM that
+    // is currently held hostage by that queue.
+    int64_t clients = 0;
+    int64_t depth = 0;
+    int64_t depth_max = 0;
+    int64_t promo_depth = 0;
+    int64_t promo_depth_max = 0;
+    int64_t disabled_clients = 0;
+    int64_t pinned_bytes = 0;
+    int64_t pinned_bytes_max = 0;
+    {
+        ScopedLocalDiskSegmentAccess access =
+            segment_manager_.getLocalDiskSegmentAccess();
+        auto& client_local_disk_segment = access.getClientLocalDiskSegment();
+        clients = static_cast<int64_t>(client_local_disk_segment.size());
+        for (auto& [client_id, segment] : client_local_disk_segment) {
+            (void)client_id;
+            if (segment == nullptr) {
+                continue;
+            }
+            int64_t client_depth = 0;
+            int64_t client_bytes = 0;
+            {
+                MutexLocker locker(&segment->offloading_mutex_);
+                if (!segment->enable_offloading) {
+                    ++disabled_clients;
+                }
+                client_depth =
+                    static_cast<int64_t>(segment->offloading_objects.size());
+                for (const auto& [storage_key, task] :
+                     segment->offloading_objects) {
+                    (void)storage_key;
+                    if (task.size > 0) {
+                        client_bytes += task.size;
+                    }
+                }
+                const int64_t client_promo_depth =
+                    static_cast<int64_t>(segment->promotion_objects.size());
+                promo_depth += client_promo_depth;
+                if (client_promo_depth > promo_depth_max) {
+                    promo_depth_max = client_promo_depth;
+                }
+            }
+            depth += client_depth;
+            pinned_bytes += client_bytes;
+            if (client_depth > depth_max) {
+                depth_max = client_depth;
+            }
+            if (client_bytes > pinned_bytes_max) {
+                pinned_bytes_max = client_bytes;
+            }
+        }
+    }
+    // NOTE: this map is drained wholesale by OffloadObjectHeartbeat, so
+    // `pending_hb` is NOT a backlog depth - it is "keys queued since that
+    // client's last heartbeat". A value of 0 therefore does not mean the
+    // backlog drained; it means a heartbeat just happened. `pinned` (bytes held
+    // by those not-yet-confirmed keys) is the number that matters.
+    LOG(INFO) << "[OFFLOAD-Q] clients=" << clients
+              << " pending_hb=" << depth << " pending_hb_max=" << depth_max
+              << " pinned=" << byte_size_to_string(pinned_bytes)
+              << " pinned_max=" << byte_size_to_string(pinned_bytes_max)
+              << " promo_depth=" << promo_depth
+              << " promo_depth_max=" << promo_depth_max
+              << " offload_disabled_clients=" << disabled_clients;
+
+    // Mode guard: with offload_on_evict=true the offload queue is whatever the
+    // last eviction cycle produced, so `pinned` is bounded by the cycle size.
+    // With offload_on_evict=false it is the live put rate instead, and a write
+    // path that cannot keep up shows up as DRAM slowly filling with in-flight
+    // objects rather than as an immediate error -- so surface it while there is
+    // still headroom.
+    {
+        static int64_t pinned_high_windows = 0;
+        const int64_t usable_dram = static_cast<int64_t>(
+            static_cast<double>(
+                MasterMetricManager::instance().get_total_mem_capacity()) *
+            eviction_high_watermark_ratio_);
+        if (usable_dram > 0 && pinned_bytes > usable_dram / 7) {
+            if (++pinned_high_windows >= 3) {
+                LOG(WARNING)
+                    << "[OFFLOAD-PINNED] pinned="
+                    << byte_size_to_string(static_cast<uint64_t>(pinned_bytes))
+                    << " has stayed above 15% of the usable DRAM pool ("
+                    << byte_size_to_string(static_cast<uint64_t>(usable_dram))
+                    << ") for " << pinned_high_windows
+                    << " consecutive windows; the offload write path may be "
+                       "falling behind the put rate";
+                pinned_high_windows = 0;
+            }
+        } else {
+            pinned_high_windows = 0;
+        }
+    }
+
+    // Promotion window: the admission gates, per window. This is the line that
+    // answers "is promotion keeping up, and which gate is the limiter".
+    const auto promo_window = LogSummaryStats::Instance().TakePromotionWindow();
+    {
+        const int64_t in_flight = static_cast<int64_t>(
+            MasterMetricManager::instance().get_promotion_in_flight());
+        if (promo_window.admitted + promo_window.completed +
+                promo_window.failed + promo_window.expired +
+                promo_window.rejected_freq + promo_window.rejected_wm +
+                promo_window.rejected_cap >
+            0) {
+            LOG(INFO) << "[PROMO-SUM] admitted=" << promo_window.admitted
+                      << " completed=" << promo_window.completed
+                      << " failed=" << promo_window.failed
+                      << " expired=" << promo_window.expired
+                      << " rej_freq=" << promo_window.rejected_freq
+                      << " rej_wm=" << promo_window.rejected_wm
+                      << " rej_cap=" << promo_window.rejected_cap
+                      << " in_flight=" << in_flight
+                      << " bytes="
+                      << byte_size_to_string(promo_window.bytes)
+                      << " pending_hb=" << promo_depth;
+        }
+    }
+
+    // Put window: how many replicas each accepted key really got. The ratio
+    // replicas/items is the effective replica_num, i.e. the reason DRAM
+    // turnover is a multiple of the injected data rate.
+    const auto put_window = LogSummaryStats::Instance().TakePutWindow();
+    if (put_window.items > 0) {
+        LOG(INFO) << "[PUT-SUM] items=" << put_window.items
+                  << " replicas=" << put_window.replicas
+                  << " replica_avg="
+                  << static_cast<double>(put_window.replicas) /
+                         static_cast<double>(put_window.items)
+                  << " promo_alloc=" << put_window.promo_alloc;
+    }
+}
+
 void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
     auto last_discard_time = std::chrono::system_clock::now();
     while (eviction_running_) {
+        // Diagnostic summaries first: they must be emitted even when the gate
+        // below does not fire, otherwise an incident window shows no state.
+        MaybeEmitPeriodicLogSummaries();
         const auto now = std::chrono::system_clock::now();
         double used_ratio =
             MasterMetricManager::instance().get_global_mem_used_ratio();
@@ -5770,8 +6176,12 @@ void MasterService::DiscardExpiredProcessingReplicas(
                     source->dec_refcnt();
                 }
             }
-            LOG(WARNING) << "Offloading task expired for key: "
-                         << task_it->first << " tenant=" << tenant_it->first;
+            // Per-key lines here used to flood the master log (thousands of
+            // lines in a few seconds after a restart); the count is reported as
+            // offload_expired= in [EVICT-SUM] instead.
+            LogSummaryStats::Instance().RecordOffloadTaskExpired();
+            VLOG(2) << "Offloading task expired for key: " << task_it->first
+                    << " tenant=" << tenant_it->first;
             task_it = tenant_state.offloading_tasks.erase(task_it);
         }
 
@@ -5802,12 +6212,14 @@ void MasterService::DiscardExpiredProcessingReplicas(
             AbortTenantQuota(tenant_it->first,
                              task_it->second.reserved_quota_charge_bytes);
             task_it->second.reserved_quota_charge_bytes = 0;
-            LOG(WARNING) << "Promotion task expired for key: "
-                         << task_it->first;
+            // Same reason as above: counted, not printed per key. Reported as
+            // expired= in [PROMO-SUM].
+            VLOG(2) << "Promotion task expired for key: " << task_it->first;
             task_it = tenant_state.promotion_tasks.erase(task_it);
             promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
             MasterMetricManager::instance().dec_promotion_in_flight();
             MasterMetricManager::instance().inc_promotion_expired();
+            LogSummaryStats::Instance().RecordPromotionExpired();
         }
 
         if (tenant_state.Empty()) {
@@ -7204,6 +7616,16 @@ void MasterService::BatchEvict(double evict_ratio_target,
     long offload_deferred_count = 0;
     long offload_cap_forced_count = 0;    // #keys force-evicted due to cap
     long offload_push_failed_forced = 0;  // #keys force-evicted on push fail
+    // #keys that already had a LOCAL_DISK replica, so their memory could be
+    // released without any offload (the cheap path of this cycle).
+    long offload_direct_count = 0;
+    // #keys whose offload could not be queued while force_evict is off: the
+    // cycle skips them and frees nothing for them. Counted so [EVICT-SUM] can
+    // show "eviction is running but reclaiming nothing".
+    long offload_push_failed_skipped = 0;
+    const auto evict_sum_start = std::chrono::steady_clock::now();
+    const double used_ratio_before =
+        MasterMetricManager::instance().get_global_mem_used_ratio();
     const long offload_cap =
         offload_on_evict_
             ? static_cast<long>(offloading_queue_limit_ * offload_cap_ratio_)
@@ -7227,6 +7649,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
 
         // LOCAL_DISK replica already exists — safe to delete MEMORY immediately
         if (has_local_disk_replica(metadata)) {
+            offload_direct_count++;
             return evict_replicas(metadata, deferred_replicas);
         }
 
@@ -7291,6 +7714,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
             offload_push_failed_forced++;
             return evict_replicas(metadata, deferred_replicas);
         }
+        offload_push_failed_skipped++;
         return 0;
     };
 
@@ -7707,7 +8131,34 @@ void MasterService::BatchEvict(double evict_ratio_target,
               << (total_eviction_base > 0
                       ? (double)evicted_count / total_eviction_base
                       : 0.0)
-              << ", target_evict_ratio=" << evict_ratio_target;
+              << ", target_evict_ratio=" << evict_ratio_target
+              << ", candidates=" << candidates.size()
+              << ", used_before=" << used_ratio_before
+              << ", used_after="
+              << MasterMetricManager::instance().get_global_mem_used_ratio()
+              << ", freed=" << byte_size_to_string(total_freed_size)
+              << ", offload_q=" << offload_deferred_count
+              << ", offload_direct=" << offload_direct_count
+              << ", push_skip=" << offload_push_failed_skipped
+              // force_drop is the sum of both force-evict paths, matching
+              // [EVICT-SUM]; the split is appended so a cycle where the queue
+              // cap was hit is distinguishable from one where the push itself
+              // failed. With offload_force_evict=false the old single counter
+              // here silently reported 0 even when keys were force-dropped on
+              // push failure.
+              << ", force_drop="
+              << (offload_cap_forced_count + offload_push_failed_forced)
+              << ", force_cap=" << offload_cap_forced_count
+              << ", force_push=" << offload_push_failed_forced
+              << ", dur_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - evict_sum_start)
+                     .count();
+    LogSummaryStats::Instance().RecordEviction(
+        evicted_count, static_cast<int64_t>(total_freed_size),
+        offload_deferred_count, offload_push_failed_skipped,
+        offload_cap_forced_count + offload_push_failed_forced,
+        static_cast<int64_t>(released_discarded_cnt));
     if (offload_on_evict_ && evicted_count == 0 && offload_deferred_count > 0) {
         LOG(WARNING) << "[EVICT] No memory freed this cycle; "
                      << offload_deferred_count
